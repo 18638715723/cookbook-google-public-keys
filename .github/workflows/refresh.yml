@@ -1,0 +1,75 @@
+name: Refresh Google public keys
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/refresh.yml']
+  schedule:
+    - cron: '13,43 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: publish-public-keys
+  cancel-in-progress: false
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Fetch official public keys and publish their original expiry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, json, os, re, time
+          from email.utils import parsedate_to_datetime
+          from urllib.error import HTTPError
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          
+          opener = build_opener(NoRedirect)
+          with opener.open('https://www.googleapis.com/oauth2/v3/certs', timeout=15) as response:
+              headers = response.headers
+              raw = response.read(32769)
+              if response.status != 200 or headers.get_content_type() != 'application/json' or len(raw) > 32768:
+                  raise ValueError('Invalid Google response')
+          keys = json.loads(raw)['keys']
+          if not isinstance(keys, list) or not 1 <= len(keys) <= 20:
+              raise ValueError('Invalid key count')
+          for key in keys:
+              if (key.get('kty'), key.get('alg'), key.get('use')) != ('RSA', 'RS256', 'sig') or 'd' in key:
+                  raise ValueError('Unexpected key type')
+              if not all(isinstance(key.get(f), str) and key[f] for f in ('kid', 'n', 'e')):
+                  raise ValueError('Incomplete key')
+          now = time.time()
+          control = headers.get('Cache-Control', '').lower()
+          limit = re.search(r'(?:^|,)\s*max-age=(\d+)(?:\s*,|$)', control)
+          if not limit or 'no-cache' in control or 'no-store' in control:
+              raise ValueError('Google response cannot be cached')
+          age = max(0, int(headers.get('Age', 0)), now - parsedate_to_datetime(headers['Date']).timestamp())
+          remaining = min(86400, int(limit[1]) - age)
+          if remaining <= 0:
+              raise ValueError('Google response already expired')
+          snapshot = dict(keys=keys, checkedAt=int(now * 1000), expiresAt=int((now + remaining) * 1000))
+          repo = os.environ['GITHUB_REPOSITORY']
+          endpoint = f'https://api.github.com/repos/{repo}/contents/google-public-keys.json'
+          api_headers = {'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json'}
+          update = {'message': 'Refresh Google public signing keys', 'branch': 'main',
+                    'content': base64.b64encode(json.dumps(snapshot).encode()).decode()}
+          try:
+              with opener.open(Request(endpoint+'?ref=main', headers=api_headers), timeout=20) as response:
+                  current = json.load(response)
+              old = json.loads(base64.b64decode(current['content']))
+              if old['keys'] == keys and abs(old['expiresAt'] - snapshot['expiresAt']) < 60000:
+                  print('Published keys and expiry are current')
+                  raise SystemExit(0)
+              update['sha'] = current['sha']
+          except HTTPError as exc:
+              if exc.code != 404:
+                  raise
+          api_headers['Content-Type'] = 'application/json'
+          with opener.open(Request(endpoint, data=json.dumps(update).encode(), headers=api_headers, method='PUT'), timeout=20) as res:
+              print('Published verified Google public keys:', res.status, len(keys))
